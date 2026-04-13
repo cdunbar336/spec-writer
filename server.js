@@ -1,11 +1,52 @@
 require("dotenv").config();
 const express = require("express");
-const Anthropic = require("@anthropic-ai/sdk").default;
 const path = require("path");
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(path.join(__dirname, "public")));
+
+const PROVIDER = (process.env.API_PROVIDER || "anthropic").toLowerCase();
+
+// ── Client factory ────────────────────────────────────────────────────────────
+
+function createClient(clientApiKey) {
+  if (PROVIDER === "bedrock") {
+    const { AnthropicBedrock } = require("@anthropic-ai/sdk");
+    return new AnthropicBedrock({
+      awsRegion: process.env.AWS_REGION || "us-east-1",
+      // Credential chain: IAM role > AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY env vars
+    });
+  }
+
+  if (PROVIDER === "vertex") {
+    const AnthropicVertex = require("@anthropic-ai/vertex").default;
+    return new AnthropicVertex({
+      projectId: process.env.VERTEX_PROJECT_ID,
+      region: process.env.VERTEX_REGION || "us-east5",
+      // Credential chain: GOOGLE_APPLICATION_CREDENTIALS > workload identity
+    });
+  }
+
+  // Default: Anthropic direct API
+  const Anthropic = require("@anthropic-ai/sdk").default;
+  const key = process.env.ANTHROPIC_API_KEY || clientApiKey;
+  if (!key) {
+    throw new Error(
+      "No API key found. Set ANTHROPIC_API_KEY in your environment or enter one in the UI."
+    );
+  }
+  return new Anthropic({ apiKey: key });
+}
+
+function getModel() {
+  if (process.env.MODEL_ID) return process.env.MODEL_ID;
+  if (PROVIDER === "bedrock") return "us.anthropic.claude-opus-4-5-20251101-v1:0";
+  if (PROVIDER === "vertex") return "claude-opus-4-5@20251101";
+  return "claude-opus-4-6";
+}
+
+// ── System prompt ─────────────────────────────────────────────────────────────
 
 const SYSTEM_PROMPT = `You are an expert technical spec writer. Your job is to convert rough notes,
 ideas, and context into a clear, structured engineering spec that engineers can immediately act on.
@@ -39,6 +80,8 @@ Rules:
 - Use plain language — avoid jargon unless it's already in the notes
 - Do not add sections beyond the six listed above`;
 
+// ── Route ─────────────────────────────────────────────────────────────────────
+
 app.post("/api/generate", async (req, res) => {
   const { notes, slack, granola, zoom, apiKey } = req.body;
 
@@ -46,12 +89,12 @@ app.post("/api/generate", async (req, res) => {
     return res.status(400).json({ error: "Notes are required." });
   }
 
-  const key = apiKey || process.env.ANTHROPIC_API_KEY;
-  if (!key) {
-    return res.status(400).json({
-      error:
-        "No API key found. Add your Anthropic API key to .env or enter it in the settings panel.",
-    });
+  let client;
+  try {
+    // For Bedrock/Vertex, client API key is ignored — auth is handled by IAM/GCP credentials
+    client = createClient(PROVIDER === "anthropic" ? apiKey : undefined);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
   }
 
   const contextParts = [];
@@ -64,20 +107,15 @@ app.post("/api/generate", async (req, res) => {
       ? `\n\n---\n## Additional Context\n\n${contextParts.join("\n\n")}`
       : "";
 
-  const userMessage = `Please write an engineering spec based on the following notes.
-
-## Raw Notes
-${notes.trim()}${contextBlock}`;
+  const userMessage = `Please write an engineering spec based on the following notes.\n\n## Raw Notes\n${notes.trim()}${contextBlock}`;
 
   try {
-    const client = new Anthropic({ apiKey: key });
-
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
     const stream = await client.messages.stream({
-      model: "claude-opus-4-6",
+      model: getModel(),
       max_tokens: 4096,
       system: SYSTEM_PROMPT,
       messages: [{ role: "user", content: userMessage }],
@@ -97,7 +135,7 @@ ${notes.trim()}${contextBlock}`;
   } catch (err) {
     const message =
       err?.status === 401
-        ? "Invalid API key. Check your Anthropic API key and try again."
+        ? "Authentication failed. Check your credentials."
         : err?.message || "Something went wrong generating the spec.";
 
     if (!res.headersSent) {
@@ -109,7 +147,10 @@ ${notes.trim()}${contextBlock}`;
   }
 });
 
+// ── Start ─────────────────────────────────────────────────────────────────────
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`\nSpec Writer running at http://localhost:${PORT}\n`);
+  console.log(`\nSpec Writer running at http://localhost:${PORT}`);
+  console.log(`Provider: ${PROVIDER} | Model: ${getModel()}\n`);
 });

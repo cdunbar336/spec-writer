@@ -40,20 +40,19 @@ Vague requirements cause engineers to build the wrong thing — or burn days in 
 - The messier your notes, the more useful the output — don't clean them up first
 - Use the context panels (Slack, Granola, Zoom) to paste supporting material
 - Copy the output as Markdown or download it as a `.md` file to paste into Notion, Linear, GitHub, etc.
-- Your API key is stored locally in your browser and never leaves your machine except to call Anthropic's API directly
 
 ---
 
 ## Technical setup
 
 ### Requirements
-- Node.js 18+
-- An Anthropic API key
+- Node.js 20+
+- An Anthropic API key (or AWS Bedrock / GCP Vertex credentials — see below)
 
 ### Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/spec-writer.git
+git clone https://github.com/cdunbar336/spec-writer.git
 cd spec-writer
 npm install
 ```
@@ -64,13 +63,13 @@ npm install
 cp .env.example .env
 ```
 
-Edit `.env` and add your API key:
+Edit `.env`. The minimum for direct Anthropic access:
 
 ```
 ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Alternatively, users can enter their key directly in the browser UI — it's stored in `localStorage` and sent to the server only to proxy the Anthropic API call.
+See `.env.example` for all options including Bedrock and Vertex.
 
 ### Running
 
@@ -78,34 +77,105 @@ Alternatively, users can enter their key directly in the browser UI — it's sto
 # Production
 npm start
 
-# Development (auto-restarts on file changes, Node 18+)
+# Development (auto-restarts on file changes)
 npm run dev
 ```
 
-The server runs on port `3000` by default. Change it with the `PORT` env var.
+Runs on port `3000` by default. Override with `PORT` env var.
+
+---
+
+## Company / Enterprise deployment
+
+Companies run their own infrastructure and can't use third-party platforms where security
+teams don't control the environment. This app ships as a Docker container and supports
+AWS Bedrock and GCP Vertex so all traffic stays inside your cloud perimeter.
+
+### Docker
+
+```bash
+docker build -t spec-writer .
+docker run -p 3000:3000 --env-file .env spec-writer
+```
+
+Or with individual env vars:
+
+```bash
+docker run -p 3000:3000 \
+  -e API_PROVIDER=bedrock \
+  -e AWS_REGION=us-east-1 \
+  spec-writer
+```
+
+### AWS Bedrock
+
+Keeps all API calls inside your AWS account. Uses standard AWS credential chain —
+attach an IAM role to your ECS task or EC2 instance. No API keys to manage.
+
+**Required IAM permissions:**
+```json
+{
+  "Effect": "Allow",
+  "Action": ["bedrock:InvokeModelWithResponseStream"],
+  "Resource": "arn:aws:bedrock:*::foundation-model/anthropic.claude-*"
+}
+```
+
+**`.env` configuration:**
+```
+API_PROVIDER=bedrock
+AWS_REGION=us-east-1
+MODEL_ID=us.anthropic.claude-opus-4-5-20251101-v1:0
+```
+
+**Common Bedrock model IDs:**
+| Model | ID |
+|---|---|
+| Claude Opus 4.5 | `us.anthropic.claude-opus-4-5-20251101-v1:0` |
+| Claude Sonnet 3.7 | `us.anthropic.claude-3-7-sonnet-20250219-v1:0` |
+| Claude Haiku 3.5 | `us.anthropic.claude-haiku-3-5-20241022-v1:0` |
+
+### GCP Vertex AI
+
+Keeps all API calls inside your GCP project. Uses workload identity — attach a service
+account to your Cloud Run service or GKE workload. No API keys to manage.
+
+**Required IAM role:** `roles/aiplatform.user` on the project
+
+**`.env` configuration:**
+```
+API_PROVIDER=vertex
+VERTEX_PROJECT_ID=my-gcp-project
+VERTEX_REGION=us-east5
+MODEL_ID=claude-opus-4-5@20251101
+```
+
+**Common Vertex model IDs:**
+| Model | ID |
+|---|---|
+| Claude Opus 4.5 | `claude-opus-4-5@20251101` |
+| Claude Sonnet 3.7 | `claude-3-7-sonnet@20250219` |
+| Claude Haiku 3.5 | `claude-haiku-3-5@20241022` |
+
+### Auth in front of the app
+
+When deployed internally, sit the app behind your existing SSO proxy. The app itself has
+no built-in auth — it relies on your infrastructure layer (Okta, Google IAP, Cloudflare
+Access, nginx + your IdP, etc.). This is the standard pattern for internal tooling.
 
 ### Architecture
 
 ```
 spec-writer/
-├── server.js          # Express server — proxies requests to Anthropic API
+├── server.js          # Express server — provider switching, SSE streaming
 ├── public/
 │   └── index.html     # Single-page UI (vanilla HTML/CSS/JS, no build step)
+├── Dockerfile
 ├── .env.example
 └── package.json
 ```
 
-- **Backend:** Express + `@anthropic-ai/sdk`, streams responses via SSE
-- **Model:** `claude-opus-4-6`
-- **Frontend:** Vanilla JS, no framework, no build step — edit `public/index.html` directly
-- **Auth:** API key from `.env` or browser `localStorage`, never persisted server-side
-
-### Deploying
-
-The app is a standard Node.js server. Deploy to any platform that runs Node:
-
-- **Railway / Render / Fly.io:** connect the repo, set `ANTHROPIC_API_KEY` as an environment variable, done
-- **Heroku:** same — `npm start` is the start command
-- **Self-hosted:** `npm start`, reverse-proxy with nginx
-
-If you deploy publicly, remove the browser API-key input flow and rely solely on the server-side `ANTHROPIC_API_KEY` env var to avoid exposing keys.
+- **Backend:** Express + `@anthropic-ai/sdk`, streams via SSE
+- **Providers:** Anthropic direct, AWS Bedrock, GCP Vertex AI
+- **Frontend:** Vanilla JS, no framework, no build step
+- **Auth:** Handled at infrastructure layer — the app trusts its network environment
